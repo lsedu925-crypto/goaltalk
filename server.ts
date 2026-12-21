@@ -3,27 +3,31 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, type GenerateContentConfig } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
+// The SDK retries 429/5xx responses by default (5 attempts with exponential
+// backoff, ~30s before a 429 even surfaces). Keep a single attempt so a busy
+// quota fails fast and the client can offer its retry button right away.
+const GEMINI_HTTP_OPTIONS = {
+  headers: { 'User-Agent': 'aistudio-build' },
+  retryOptions: { attempts: 1 },
+};
+
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
+  httpOptions: GEMINI_HTTP_OPTIONS,
 });
 
 // Audio transcription and TTS require v1beta (SDK 3.0+ defaults to v1).
 const audioAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
+  httpOptions: GEMINI_HTTP_OPTIONS,
 });
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Zephyr', 'Fenrir']);
@@ -59,12 +63,18 @@ const LEVEL_GUIDES: Record<number, string> = {
 };
 
 const MAX_HISTORY_TURNS = 14;
+// Chat and evaluation run on the official fast model through models.generateContent.
+const FAST_MODEL = 'gemini-2.5-flash';
+// Legacy safety net, tried at most once and only when the fast model itself is
+// rejected (never on 429, so a busy quota never doubles up requests).
+const LEGACY_FALLBACK_MODEL = 'gemini-helium';
 // Output is reply(1-2 sentences) + Korean meaning + short tip + 3 suggestions.
 // Keep the cap light (450 tokens) so generation itself stays fast.
 const CHAT_MAX_OUTPUT_TOKENS = 450;
 const EVAL_MAX_OUTPUT_TOKENS = 2048;
 const CHAT_REQUEST_TIMEOUT_MS = 20000;
 const CHAT_STREAM_TIMEOUT_MS = 25000;
+const EVAL_REQUEST_TIMEOUT_MS = 30000;
 
 // "reply" is intentionally the FIRST property so streamed JSON text contains the
 // English line before anything else — the client can show and speak it right away.
@@ -88,6 +98,38 @@ const CHAT_SCHEMA = {
     },
   },
   required: ['reply', 'koreanMeaning', 'tip', 'readyToFinish', 'suggestions'],
+};
+
+const EVAL_SCHEMA = {
+  type: 'object',
+  properties: {
+    passed: { type: 'boolean' },
+    score: { type: 'integer' },
+    stars: { type: 'integer' },
+    praiseEffort: { type: 'string' },
+    praiseGrowth: { type: 'string' },
+    weakSummary: { type: 'string' },
+    weakFixes: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    practicePhrases: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    teacherClosing: { type: 'string' },
+  },
+  required: [
+    'passed',
+    'score',
+    'stars',
+    'praiseEffort',
+    'praiseGrowth',
+    'weakSummary',
+    'weakFixes',
+    'practicePhrases',
+    'teacherClosing',
+  ],
 };
 
 type ChatMode = 'roleplay' | 'test' | 'free';
@@ -197,13 +239,28 @@ function extractTextFromSteps(steps: unknown): string {
   return out;
 }
 
+function getHttpStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const status = (err as { status?: unknown }).status;
+  return typeof status === 'number' ? status : undefined;
+}
+
+function errorMessageText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 function getApiErrorStatus(err: unknown): { status: number; message: string } {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+  const msg = errorMessageText(err);
+  const httpStatus = getHttpStatus(err);
+  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || httpStatus === 401 || httpStatus === 403) {
     return { status: 403, message: 'AI 연결 설정을 확인해 주세요. (Settings > Secrets)' };
   }
-  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429') || httpStatus === 429) {
     return { status: 429, message: '요청이 잠시 많아요. 몇 초 뒤에 다시 시도해 주세요.' };
+  }
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'TimeoutError' || name === 'AbortError' || /timed? ?out|timeout/i.test(msg)) {
+    return { status: 504, message: '응답이 평소보다 늦어지고 있어요. 다시 시도해 주세요.' };
   }
   return { status: 500, message: '응답을 불러오는 중 문제가 생겼어요. 다시 시도해 주세요.' };
 }
@@ -389,6 +446,84 @@ function parseChatReply(raw: string | undefined, nickname: string): ChatReply | 
   return { reply, koreanMeaning, tip, readyToFinish, suggestions };
 }
 
+// ---- Fast path: official gemini-2.5-flash through models.generateContent ----
+
+function buildFastGenConfig(args: {
+  systemInstruction: string;
+  schema: unknown;
+  maxOutputTokens: number;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+}): GenerateContentConfig {
+  return {
+    systemInstruction: args.systemInstruction,
+    responseMimeType: 'application/json',
+    responseSchema: args.schema,
+    maxOutputTokens: args.maxOutputTokens,
+    // No thinking budget for short JSON replies/reports: much lower latency.
+    thinkingConfig: { thinkingBudget: 0 },
+    // Exactly one HTTP request per turn (no hidden continuation hops).
+    automaticContinuation: false,
+    // One attempt only: a 429 fails fast instead of retrying with backoff.
+    httpOptions: {
+      timeout: args.timeoutMs,
+      retryOptions: { attempts: 1 },
+    },
+    abortSignal: args.abortSignal,
+  };
+}
+
+async function generateFastText(args: {
+  systemInstruction: string;
+  promptText: string;
+  schema: unknown;
+  maxOutputTokens: number;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+}): Promise<string> {
+  const response = await ai.models.generateContent({
+    model: FAST_MODEL,
+    contents: args.promptText,
+    config: buildFastGenConfig(args),
+  });
+  return response.text ?? '';
+}
+
+async function generateFastTextStream(args: {
+  systemInstruction: string;
+  promptText: string;
+  schema: unknown;
+  maxOutputTokens: number;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+}) {
+  return ai.models.generateContentStream({
+    model: FAST_MODEL,
+    contents: args.promptText,
+    config: buildFastGenConfig(args),
+  });
+}
+
+// ---- Legacy safety net: gemini-helium via interactions.create ----
+// Tried at most once, and only when gemini-2.5-flash is rejected/unavailable
+// (never on 429, auth failure, timeout, or network error).
+
+function shouldFallbackToLegacyModel(err: unknown): boolean {
+  const msg = errorMessageText(err);
+  const status = getHttpStatus(err);
+  if (
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('429')
+  ) {
+    return false;
+  }
+  if (status === 400 || status === 404) return true;
+  if (status !== undefined && status >= 500 && status < 600) return true;
+  return false;
+}
+
 function isThinkingLevelError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   const mentionsThinking = /thinking_level|thinking level|minimal/i.test(msg);
@@ -410,7 +545,7 @@ function thinkingLevelQueue(): ThinkingLevelName[] {
   return queue.filter((level, idx) => queue.indexOf(level) === idx);
 }
 
-async function createChatInteraction(args: {
+async function createLegacyChatInteraction(args: {
   systemInstruction: string;
   promptText: string;
   maxOutputTokens?: number;
@@ -420,7 +555,7 @@ async function createChatInteraction(args: {
     try {
       const interaction = await ai.interactions.create(
         {
-          model: 'gemini-helium',
+          model: LEGACY_FALLBACK_MODEL,
           system_instruction: args.systemInstruction,
           input: args.promptText,
           store: false,
@@ -434,7 +569,7 @@ async function createChatInteraction(args: {
             schema: CHAT_SCHEMA,
           },
         },
-        { timeout_ms: CHAT_REQUEST_TIMEOUT_MS }
+        { timeout_ms: CHAT_REQUEST_TIMEOUT_MS, retries: { strategy: 'none' } }
       );
       preferredThinkingLevel = thinkingLevel;
       return interaction;
@@ -447,13 +582,13 @@ async function createChatInteraction(args: {
   throw lastErr;
 }
 
-async function createChatInteractionStream(args: { systemInstruction: string; promptText: string }) {
+async function createLegacyChatInteractionStream(args: { systemInstruction: string; promptText: string }) {
   let lastErr: unknown;
   for (const thinkingLevel of thinkingLevelQueue()) {
     try {
       const stream = await ai.interactions.create(
         {
-          model: 'gemini-helium',
+          model: LEGACY_FALLBACK_MODEL,
           system_instruction: args.systemInstruction,
           input: args.promptText,
           store: false,
@@ -468,7 +603,7 @@ async function createChatInteractionStream(args: { systemInstruction: string; pr
             schema: CHAT_SCHEMA,
           },
         },
-        { timeout_ms: CHAT_STREAM_TIMEOUT_MS }
+        { timeout_ms: CHAT_STREAM_TIMEOUT_MS, retries: { strategy: 'none' } }
       );
       preferredThinkingLevel = thinkingLevel;
       return stream;
@@ -481,26 +616,13 @@ async function createChatInteractionStream(args: { systemInstruction: string; pr
   throw lastErr;
 }
 
-async function runChatUnary(req: ChatRequest): Promise<ChatReply> {
-  const { systemInstruction, promptText } = buildChatPrompt(req);
-  const interaction = await createChatInteraction({
-    systemInstruction,
-    promptText,
-    maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
-  });
-  return parseChatReply(interaction.output_text, req.nickname) || fallbackChatReply(req.nickname);
-}
-
-async function runChatStreaming(
-  req: ChatRequest,
+async function runLegacyChatStreaming(
+  args: { systemInstruction: string; promptText: string },
   onDelta?: (text: string) => void
-): Promise<ChatReply> {
-  // Exactly ONE streaming Gemini call per turn. No parallel unary fallback: a
-  // slow first byte must never double the request count and trigger a 429.
-  const { systemInstruction, promptText } = buildChatPrompt(req);
+): Promise<string> {
   let raw = '';
   try {
-    const stream = await createChatInteractionStream({ systemInstruction, promptText });
+    const stream = await createLegacyChatInteractionStream(args);
     for await (const event of stream) {
       if (event.event_type === 'step.delta') {
         const delta = event.delta;
@@ -522,7 +644,73 @@ async function runChatStreaming(
     }
   } catch (err) {
     if (!raw) throw err;
-    console.warn('Chat stream ended early; kept recovered reply.', err);
+    console.warn('Legacy chat stream ended early; kept recovered reply.', err);
+  }
+  return raw;
+}
+
+async function runChatUnary(req: ChatRequest): Promise<ChatReply> {
+  const { systemInstruction, promptText } = buildChatPrompt(req);
+  let raw: string;
+  try {
+    raw = await generateFastText({
+      systemInstruction,
+      promptText,
+      schema: CHAT_SCHEMA,
+      maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
+      timeoutMs: CHAT_REQUEST_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (!shouldFallbackToLegacyModel(err)) throw err;
+    console.warn('gemini-2.5-flash failed; trying legacy gemini-helium once.', err);
+    const interaction = await createLegacyChatInteraction({
+      systemInstruction,
+      promptText,
+      maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
+    });
+    raw = interaction.output_text ?? '';
+  }
+  return parseChatReply(raw, req.nickname) || fallbackChatReply(req.nickname);
+}
+
+async function runChatStreaming(
+  req: ChatRequest,
+  onDelta?: (text: string) => void,
+  abortSignal?: AbortSignal
+): Promise<ChatReply> {
+  // Exactly ONE Gemini call per turn. No parallel unary fallback: a slow first
+  // byte must never double the request count and trigger a 429.
+  const { systemInstruction, promptText } = buildChatPrompt(req);
+  let raw = '';
+  let useLegacy = false;
+  try {
+    const stream = await generateFastTextStream({
+      systemInstruction,
+      promptText,
+      schema: CHAT_SCHEMA,
+      maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
+      timeoutMs: CHAT_STREAM_TIMEOUT_MS,
+      abortSignal,
+    });
+    for await (const chunk of stream) {
+      const text = chunk.text;
+      if (text) {
+        raw += text;
+        onDelta?.(text);
+      }
+    }
+  } catch (err) {
+    if (!raw && shouldFallbackToLegacyModel(err)) {
+      console.warn('gemini-2.5-flash stream failed; trying legacy gemini-helium once.', err);
+      useLegacy = true;
+    } else if (!raw) {
+      throw err;
+    } else {
+      console.warn('Chat stream ended early; kept recovered reply.', err);
+    }
+  }
+  if (useLegacy) {
+    raw = await runLegacyChatStreaming({ systemInstruction, promptText }, onDelta);
   }
   const reply = parseChatReply(raw, req.nickname);
   if (!reply) throw new Error('Chat stream returned no usable reply.');
@@ -581,8 +769,11 @@ async function startServer() {
 
     let finished = false;
     let clientClosed = false;
+    const clientAbort = new AbortController();
     res.on('close', () => {
       clientClosed = true;
+      // Stop the upstream Gemini stream when the client disconnects.
+      clientAbort.abort();
     });
 
     const send = (payload: unknown) => {
@@ -596,7 +787,7 @@ async function startServer() {
 
     send({ type: 'start' });
     try {
-      const reply = await runChatStreaming(chatReq, (text) => send({ type: 'delta', text }));
+      const reply = await runChatStreaming(chatReq, (text) => send({ type: 'delta', text }), clientAbort.signal);
       send({ type: 'done', ...reply });
     } catch (err) {
       const mapped = getApiErrorStatus(err);
@@ -650,50 +841,15 @@ async function startServer() {
     ].join('\n');
 
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: `Here is the level test conversation transcript:\n\n${transcript}\n\nEvaluate ${nickname}'s performance now.`,
-        store: false,
-        generation_config: { thinking_level: 'low', max_output_tokens: EVAL_MAX_OUTPUT_TOKENS },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              passed: { type: 'boolean' },
-              score: { type: 'integer' },
-              stars: { type: 'integer' },
-              praiseEffort: { type: 'string' },
-              praiseGrowth: { type: 'string' },
-              weakSummary: { type: 'string' },
-              weakFixes: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              practicePhrases: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              teacherClosing: { type: 'string' },
-            },
-            required: [
-              'passed',
-              'score',
-              'stars',
-              'praiseEffort',
-              'praiseGrowth',
-              'weakSummary',
-              'weakFixes',
-              'practicePhrases',
-              'teacherClosing',
-            ],
-          },
-        },
+      const rawReport = await generateFastText({
+        systemInstruction,
+        promptText: `Here is the level test conversation transcript:\n\n${transcript}\n\nEvaluate ${nickname}'s performance now.`,
+        schema: EVAL_SCHEMA,
+        maxOutputTokens: EVAL_MAX_OUTPUT_TOKENS,
+        timeoutMs: EVAL_REQUEST_TIMEOUT_MS,
       });
 
-      const parsed = safeJsonParse(interaction.output_text, {
+      const parsed = safeJsonParse(rawReport, {
         passed: true,
         score: 80,
         stars: 2,
