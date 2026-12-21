@@ -60,16 +60,10 @@ const LEVEL_GUIDES: Record<number, string> = {
 
 const MAX_HISTORY_TURNS = 14;
 // Output is reply(1-2 sentences) + Korean meaning + short tip + 3 suggestions.
-// A cap keeps runaway generations short; it does not slow down normal replies.
-const CHAT_MAX_OUTPUT_TOKENS = 800;
-// Lighter cap for the latency fallback path (same schema, shorter tail).
-const CHAT_FAST_MAX_OUTPUT_TOKENS = 600;
+// Keep the cap light (450 tokens) so generation itself stays fast.
+const CHAT_MAX_OUTPUT_TOKENS = 450;
 const EVAL_MAX_OUTPUT_TOKENS = 2048;
-// If the streaming call has not produced its first text token by then (e.g. the
-// upstream proxy buffers SSE, or the model is thinking), a fast unary call is
-// fired immediately in parallel and whichever answers first wins.
-const CHAT_STREAM_FIRST_BYTE_TIMEOUT_MS = 1800;
-const CHAT_REQUEST_TIMEOUT_MS = 15000;
+const CHAT_REQUEST_TIMEOUT_MS = 20000;
 const CHAT_STREAM_TIMEOUT_MS = 25000;
 
 // "reply" is intentionally the FIRST property so streamed JSON text contains the
@@ -487,105 +481,52 @@ async function createChatInteractionStream(args: { systemInstruction: string; pr
   throw lastErr;
 }
 
-async function runChatUnary(req: ChatRequest, opts: { fast?: boolean } = {}): Promise<ChatReply> {
+async function runChatUnary(req: ChatRequest): Promise<ChatReply> {
   const { systemInstruction, promptText } = buildChatPrompt(req);
   const interaction = await createChatInteraction({
     systemInstruction,
     promptText,
-    maxOutputTokens: opts.fast ? CHAT_FAST_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS,
+    maxOutputTokens: CHAT_MAX_OUTPUT_TOKENS,
   });
   return parseChatReply(interaction.output_text, req.nickname) || fallbackChatReply(req.nickname);
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function runChatStreaming(
   req: ChatRequest,
   onDelta?: (text: string) => void
 ): Promise<ChatReply> {
+  // Exactly ONE streaming Gemini call per turn. No parallel unary fallback: a
+  // slow first byte must never double the request count and trigger a 429.
   const { systemInstruction, promptText } = buildChatPrompt(req);
   let raw = '';
-  let firstTextSeen = false;
-  let deltasEnabled = true;
-  let resolveFirstText: (() => void) | null = null;
-  const firstTextPromise = new Promise<void>((resolve) => {
-    resolveFirstText = resolve;
-  });
-  const markFirstText = () => {
-    if (firstTextSeen) return;
-    firstTextSeen = true;
-    resolveFirstText?.();
-  };
-
-  const streamTask = (async (): Promise<ChatReply | null> => {
-    try {
-      const stream = await createChatInteractionStream({ systemInstruction, promptText });
-      for await (const event of stream) {
-        if (event.event_type === 'step.delta') {
-          const delta = event.delta;
-          if (delta && delta.type === 'text' && typeof delta.text === 'string' && delta.text) {
-            raw += delta.text;
-            markFirstText();
-            if (deltasEnabled) onDelta?.(delta.text);
-          }
-        } else if (event.event_type === 'interaction.completed') {
-          if (!raw) {
-            const full = extractTextFromSteps(event.interaction?.steps);
-            if (full) {
-              raw = full;
-              markFirstText();
-              if (deltasEnabled) onDelta?.(full);
-            }
-          }
-        } else if (event.event_type === 'error') {
-          throw new Error(event.error?.message || 'Interaction stream error');
+  try {
+    const stream = await createChatInteractionStream({ systemInstruction, promptText });
+    for await (const event of stream) {
+      if (event.event_type === 'step.delta') {
+        const delta = event.delta;
+        if (delta && delta.type === 'text' && typeof delta.text === 'string' && delta.text) {
+          raw += delta.text;
+          onDelta?.(delta.text);
         }
+      } else if (event.event_type === 'interaction.completed') {
+        if (!raw) {
+          const full = extractTextFromSteps(event.interaction?.steps);
+          if (full) {
+            raw = full;
+            onDelta?.(full);
+          }
+        }
+      } else if (event.event_type === 'error') {
+        throw new Error(event.error?.message || 'Interaction stream error');
       }
-    } catch (err) {
-      if (!raw) {
-        console.warn('Chat stream failed before any text; falling back.', err);
-        return null;
-      }
-      console.warn('Chat stream ended early; kept recovered reply.', err);
     }
-    return parseChatReply(raw, req.nickname);
-  })();
-
-  const outcome = await Promise.race([
-    streamTask.then((reply) => ({ type: 'stream' as const, reply })),
-    firstTextPromise.then(() => ({ type: 'firstText' as const })),
-    delay(CHAT_STREAM_FIRST_BYTE_TIMEOUT_MS).then(() => ({ type: 'slow' as const })),
-  ]);
-
-  if (outcome.type === 'stream') {
-    if (outcome.reply) return outcome.reply;
-    return runChatUnary(req, { fast: true });
+  } catch (err) {
+    if (!raw) throw err;
+    console.warn('Chat stream ended early; kept recovered reply.', err);
   }
-
-  if (outcome.type === 'firstText') {
-    const reply = await streamTask;
-    if (reply) return reply;
-    return runChatUnary(req, { fast: true });
-  }
-
-  // First byte is late (buffered proxy, slow start, long thinking…).
-  // Fire a lightweight unary call right away and take whichever finishes first.
-  console.warn('Chat stream first byte was slow; racing a fast unary fallback.');
-  deltasEnabled = false;
-  const unaryTask = runChatUnary(req, { fast: true }).catch((err) => {
-    console.warn('Fast fallback failed:', err);
-    return null;
-  });
-  const raced = await Promise.race([
-    streamTask.then((reply) => reply || null),
-    unaryTask,
-  ]);
-  if (raced) return raced;
-  const remaining = await Promise.race([streamTask, unaryTask]);
-  if (remaining) return remaining;
-  throw new Error('Chat response timed out.');
+  const reply = parseChatReply(raw, req.nickname);
+  if (!reply) throw new Error('Chat stream returned no usable reply.');
+  return reply;
 }
 
 // In-memory TTS cache so repeated lines (replays, refreshes, prefetches) are instant.
