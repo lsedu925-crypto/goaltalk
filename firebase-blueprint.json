@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Stores the student's nickname, preferred English teacher voice, unlocked track levels, and completed practice scenarios.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the student owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "description": "Display nickname shown in greetings and coach feedback.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "selectedVoice": {
+          "type": "string",
+          "description": "Selected Gemini TTS teacher voice ID.",
+          "enum": ["Kore", "Puck", "Zephyr", "Fenrir"]
+        },
+        "dailyUnlockedLevel": {
+          "type": "integer",
+          "description": "Highest unlocked level in the Daily Life track (1 to 4)."
+        },
+        "soccerUnlockedLevel": {
+          "type": "integer",
+          "description": "Highest unlocked level in the Soccer English track (1 to 4)."
+        },
+        "completedScenarios": {
+          "type": "array",
+          "description": "List of scenario IDs completed at least once (max 40)."
+        },
+        "totalSessions": {
+          "type": "integer",
+          "description": "Total number of completed roleplay or test sessions."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "nickname",
+        "selectedVoice",
+        "dailyUnlockedLevel",
+        "soccerUnlockedLevel",
+        "completedScenarios",
+        "totalSessions",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TestReport": {
+      "title": "TestReport",
+      "description": "Evaluation report produced by the AI teacher/coach after a level-up conversation test.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the student who took the test.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "track": {
+          "type": "string",
+          "description": "Track identifier for the conversation test.",
+          "enum": ["daily", "soccer"]
+        },
+        "level": {
+          "type": "integer",
+          "description": "Level tested (1 to 4)."
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "Whether the student passed and unlocked the next level."
+        },
+        "score": {
+          "type": "integer",
+          "description": "Encouraging score out of 100."
+        },
+        "stars": {
+          "type": "integer",
+          "description": "Star rating from 1 to 3."
+        },
+        "teacherName": {
+          "type": "string",
+          "description": "Teacher or coach persona name used for the test.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "praiseEffort": {
+          "type": "string",
+          "description": "Specific Korean praise for the student's effort.",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "praiseGrowth": {
+          "type": "string",
+          "description": "Specific Korean praise for improved expressions and confidence.",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "weakSummary": {
+          "type": "string",
+          "description": "Easy-to-understand Korean summary of what was difficult or missing.",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "weakFixes": {
+          "type": "array",
+          "description": "Up to 6 concise before-and-after correction strings."
+        },
+        "practicePhrases": {
+          "type": "array",
+          "description": "Up to 6 recommended English practice phrases."
+        },
+        "teacherClosing": {
+          "type": "string",
+          "description": "Warm closing encouragement from the teacher or coach.",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the report was saved."
+        }
+      },
+      "required": [
+        "ownerId",
+        "track",
+        "level",
+        "passed",
+        "score",
+        "stars",
+        "teacherName",
+        "praiseEffort",
+        "praiseGrowth",
+        "weakSummary",
+        "weakFixes",
+        "practicePhrases",
+        "teacherClosing",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/profiles/{userId}": {
+      "schema": { "$ref": "StudentProfile" },
+      "description": "Per-user learning profile, voice selection, and unlocked stage progress."
+    },
+    "/testReports/{reportId}": {
+      "schema": { "$ref": "TestReport" },
+      "description": "Saved level-up conversation test reports with teacher praise and weak-point notes."
+    }
+  }
+}

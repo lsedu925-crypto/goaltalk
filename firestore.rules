@@ -1,0 +1,158 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidVoice(v) {
+      return v is string && v in ['Kore', 'Puck', 'Zephyr', 'Fenrir'];
+    }
+
+    function isValidTrack(t) {
+      return t is string && t in ['daily', 'soccer'];
+    }
+
+    function isBoundedStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 240));
+    }
+
+    function isValidProfile(data, uid) {
+      return data.keys().hasAll([
+          'userId',
+          'nickname',
+          'selectedVoice',
+          'dailyUnlockedLevel',
+          'soccerUnlockedLevel',
+          'completedScenarios',
+          'totalSessions',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'nickname',
+          'selectedVoice',
+          'dailyUnlockedLevel',
+          'soccerUnlockedLevel',
+          'completedScenarios',
+          'totalSessions',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string && data.userId == uid && isValidId(data.userId)
+        && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
+        && isValidVoice(data.selectedVoice)
+        && data.dailyUnlockedLevel is int && data.dailyUnlockedLevel >= 1 && data.dailyUnlockedLevel <= 4
+        && data.soccerUnlockedLevel is int && data.soccerUnlockedLevel >= 1 && data.soccerUnlockedLevel <= 4
+        && isBoundedStringList(data.completedScenarios, 40)
+        && data.totalSessions is int && data.totalSessions >= 0 && data.totalSessions <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTestReport(data, uid) {
+      return data.keys().hasAll([
+          'ownerId',
+          'track',
+          'level',
+          'passed',
+          'score',
+          'stars',
+          'teacherName',
+          'praiseEffort',
+          'praiseGrowth',
+          'weakSummary',
+          'weakFixes',
+          'practicePhrases',
+          'teacherClosing',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'track',
+          'level',
+          'passed',
+          'score',
+          'stars',
+          'teacherName',
+          'praiseEffort',
+          'praiseGrowth',
+          'weakSummary',
+          'weakFixes',
+          'practicePhrases',
+          'teacherClosing',
+          'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == uid && isValidId(data.ownerId)
+        && isValidTrack(data.track)
+        && data.level is int && data.level >= 1 && data.level <= 4
+        && data.passed is bool
+        && data.score is int && data.score >= 0 && data.score <= 100
+        && data.stars is int && data.stars >= 1 && data.stars <= 3
+        && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 40
+        && data.praiseEffort is string && data.praiseEffort.size() >= 1 && data.praiseEffort.size() <= 600
+        && data.praiseGrowth is string && data.praiseGrowth.size() >= 1 && data.praiseGrowth.size() <= 600
+        && data.weakSummary is string && data.weakSummary.size() >= 1 && data.weakSummary.size() <= 800
+        && isBoundedStringList(data.weakFixes, 6)
+        && isBoundedStringList(data.practicePhrases, 6)
+        && data.teacherClosing is string && data.teacherClosing.size() >= 1 && data.teacherClosing.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
+    match /profiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidProfile(incoming(), request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidProfile(incoming(), request.auth.uid)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['selectedVoice', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['completedScenarios', 'totalSessions', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['dailyUnlockedLevel', 'soccerUnlockedLevel', 'totalSessions', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['dailyUnlockedLevel', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['soccerUnlockedLevel', 'updatedAt'])
+        );
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /testReports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(reportId)
+        && isValidTestReport(incoming(), request.auth.uid)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(reportId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

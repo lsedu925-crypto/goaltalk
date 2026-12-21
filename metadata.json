@@ -1,0 +1,6 @@
+{
+  "name": "GoalTalk",
+  "description": "초등학교 6학년 축구 선수를 위한 단계별 실생활 & 실전 축구 영어회화 롤플레잉 학습 앱",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
