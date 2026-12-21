@@ -119,30 +119,72 @@ export async function requestTeacherTurn(
  *   so the caller can fall back to `requestTeacherTurn`.
  * - Throws ChatRequestError for API errors (rate limit, server error, …).
  */
+export const FIRST_TEXT_TIMEOUT_MS = 8000;
+
 export async function streamTeacherTurn(
   payload: Record<string, unknown>,
   handlers: StreamHandlers = {},
-  opts: { signal?: AbortSignal } = {}
+  opts: { signal?: AbortSignal; firstTextTimeoutMs?: number } = {}
 ): Promise<TeacherReply | null> {
+  // Never leave the student staring at "preparing..." forever: if no usable
+  // reply text has arrived within the timeout, abort and report a retryable error.
+  const firstTextTimeoutMs = opts.firstTextTimeoutMs ?? FIRST_TEXT_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  let sawText = false;
+  const onExternalAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort();
+    else opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const firstTextTimer = setTimeout(() => {
+    if (sawText) return;
+    timedOut = true;
+    controller.abort();
+  }, firstTextTimeoutMs);
+  const cleanup = () => {
+    clearTimeout(firstTextTimer);
+    opts.signal?.removeEventListener('abort', onExternalAbort);
+  };
+  const timeoutError = () =>
+    new ChatRequestError(
+      '선생님 응답이 평소보다 늦어지고 있어요. 아래 "다시 시도"를 눌러 주세요.',
+      408
+    );
+  const markTextSeen = () => {
+    if (sawText) return;
+    sawText = true;
+    clearTimeout(firstTextTimer);
+  };
+
   let res: Response;
   try {
     res = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: opts.signal,
+      signal: controller.signal,
     });
   } catch (err) {
+    cleanup();
+    if (timedOut) throw timeoutError();
     if (isAbortError(err)) throw err;
     return null;
   }
 
-  if (res.status === 404 || res.status === 405) return null;
+  if (res.status === 404 || res.status === 405) {
+    cleanup();
+    return null;
+  }
   if (!res.ok) {
+    cleanup();
     const data = await res.json().catch(() => null);
     throw new ChatRequestError(data?.error || '선생님 답변을 불러오지 못했어요.', res.status);
   }
-  if (!res.body) return null;
+  if (!res.body) {
+    cleanup();
+    return null;
+  }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -168,14 +210,18 @@ export async function streamTeacherTurn(
       if (!partial) return;
       if (partial.closed) {
         if (!replyClosed && partial.value.trim()) {
+          markTextSeen();
           replyClosed = true;
           handlers.onReplyClosed?.(partial.value.trim());
         }
       } else if (!replyClosed && partial.value) {
+        markTextSeen();
         handlers.onReplyDelta?.(partial.value);
       }
     } else if (evt.type === 'done') {
-      finalReply = normalizeReply(evt);
+      const done = normalizeReply(evt);
+      if (done.reply) markTextSeen();
+      finalReply = done;
     } else if (evt.type === 'error') {
       streamError = new ChatRequestError(
         typeof evt.error === 'string' ? evt.error : '선생님 답변을 불러오지 못했어요.',
@@ -199,9 +245,14 @@ export async function streamTeacherTurn(
     buffer += decoder.decode();
     if (buffer.trim()) handleLine(buffer.trim());
   } catch (err) {
-    if (isAbortError(err)) throw err;
+    if (isAbortError(err)) {
+      cleanup();
+      if (timedOut && !sawText) throw timeoutError();
+      throw err;
+    }
     // Connection cut mid-stream: fall through and salvage what arrived.
   } finally {
+    cleanup();
     try {
       reader.releaseLock();
     } catch {

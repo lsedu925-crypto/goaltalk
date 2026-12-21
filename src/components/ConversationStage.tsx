@@ -8,6 +8,7 @@ import {
   Headphones,
   Lightbulb,
   Mic,
+  RefreshCw,
   Send,
   Square,
   Turtle,
@@ -32,6 +33,7 @@ import {
   streamTeacherTurn,
   type TeacherReply,
 } from '../lib/chat';
+import { buildInstantOpening } from '../lib/opening';
 import {
   createLiveRecognizer,
   isLiveRecognitionSupported,
@@ -113,6 +115,7 @@ export function ConversationStage({
   const [readyToFinish, setReadyToFinish] = useState(false);
   const [playingTurnId, setPlayingTurnId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retryAvailable, setRetryAvailable] = useState(false);
   const [report, setReport] = useState<TestEvaluationReport | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -120,6 +123,12 @@ export function ConversationStage({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const startedSessionRef = useRef<string>('');
+  const openingVoiceRef = useRef<VoiceId | null>(null);
+  const lastRequestRef = useRef<{
+    isStart: boolean;
+    history: ChatTurn[];
+    userMessage?: string;
+  } | null>(null);
   const playingTurnRef = useRef<string | null>(null);
   const activeRequestRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -215,6 +224,52 @@ export function ConversationStage({
     });
   };
 
+  /**
+   * Shows and speaks the opening line instantly (0 ms, no network wait).
+   * The AI is only asked once the student says their first line.
+   */
+  const startInstantOpening = (opts?: { speak?: boolean }) => {
+    const voiceForOpening = selectedVoiceRef.current;
+    openingVoiceRef.current = voiceForOpening;
+    abortRef.current?.abort();
+    activeRequestRef.current += 1;
+    const opening = buildInstantOpening({
+      mode: session.mode,
+      track: session.track,
+      level: session.level,
+      scenarioId: session.scenarioId,
+      title: session.title,
+      scene: session.scene,
+      role: session.role,
+      goal: session.goal,
+      keyPhrases: session.keyPhrases,
+      topic: session.topic,
+      voiceId: voiceForOpening,
+      nickname,
+    });
+    const turnId = `t-open-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setIsLoading(false);
+    setPendingTurnId(null);
+    setErrorMsg(null);
+    setRetryAvailable(false);
+    setReadyToFinish(false);
+    lastRequestRef.current = null;
+    setTurns([
+      {
+        id: turnId,
+        role: 'teacher',
+        text: opening.reply,
+        koreanMeaning: opening.koreanMeaning,
+        tip: opening.tip,
+      },
+    ]);
+    setSuggestions(opening.suggestions);
+    setSuggestionsOpen(session.mode !== 'free');
+    if (opts?.speak !== false && autoSpeakRef.current && opening.reply.trim()) {
+      void playText(turnId, opening.reply, false);
+    }
+  };
+
   const fetchNextTeacherTurn = async (opts: {
     isStart: boolean;
     history: ChatTurn[];
@@ -224,9 +279,15 @@ export function ConversationStage({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    lastRequestRef.current = {
+      isStart: opts.isStart,
+      history: opts.history,
+      userMessage: opts.userMessage,
+    };
 
     setIsLoading(true);
     setErrorMsg(null);
+    setRetryAvailable(false);
 
     const turnId = `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setPendingTurnId(turnId);
@@ -256,6 +317,8 @@ export function ConversationStage({
 
     const applyFinalReply = (data: TeacherReply) => {
       if (requestId !== activeRequestRef.current) return;
+      lastRequestRef.current = null;
+      setRetryAvailable(false);
       const text = data.reply || '';
       upsertTeacherTurn(turnId, {
         text,
@@ -303,7 +366,13 @@ export function ConversationStage({
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       if (requestId === activeRequestRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : '대화 연결 중 문제가 생겼어요.');
+        const isTimeout = err instanceof ChatRequestError && err.status === 408;
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : '대화 연결 중 문제가 생겼어요. 다시 시도해 주세요.'
+        );
+        setRetryAvailable(Boolean(lastRequestRef.current) && (isTimeout || !(err instanceof ChatRequestError) || err.status >= 500));
         // Drop an empty placeholder bubble if nothing arrived.
         setTurns((prev) => prev.filter((t) => !(t.id === turnId && !t.text.trim())));
       }
@@ -315,17 +384,62 @@ export function ConversationStage({
     }
   };
 
+  const handleRetryLastTurn = () => {
+    const last = lastRequestRef.current;
+    if (!last || isLoading) return;
+    setErrorMsg(null);
+    setRetryAvailable(false);
+    void fetchNextTeacherTurn(last);
+  };
+
   useEffect(() => {
     if (startedSessionRef.current === session.scenarioId) return;
     startedSessionRef.current = session.scenarioId;
-    setTurns([]);
     setReport(null);
-    setReadyToFinish(false);
-    setSuggestions([]);
-    setSuggestionsOpen(session.mode !== 'free');
-    void fetchNextTeacherTurn({ isStart: true, history: [] });
+    startInstantOpening({ speak: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.scenarioId]);
+
+  // Switching the teacher/coach before the student's first reply swaps the
+  // opening line instantly (0 ms) to match the new voice's tone.
+  useEffect(() => {
+    if (startedSessionRef.current !== session.scenarioId) return;
+    if (openingVoiceRef.current === selectedVoice) return;
+    if (turns.length !== 1 || turns[0].role !== 'teacher') {
+      openingVoiceRef.current = selectedVoice;
+      return;
+    }
+    openingVoiceRef.current = selectedVoice;
+    const opening = buildInstantOpening({
+      mode: session.mode,
+      track: session.track,
+      level: session.level,
+      scenarioId: session.scenarioId,
+      title: session.title,
+      scene: session.scene,
+      role: session.role,
+      goal: session.goal,
+      keyPhrases: session.keyPhrases,
+      topic: session.topic,
+      voiceId: selectedVoice,
+      nickname,
+    });
+    stopSpeaking();
+    setPlayingTurn(null);
+    setTurns((prev) => {
+      if (prev.length !== 1 || prev[0].role !== 'teacher') return prev;
+      return [
+        {
+          ...prev[0],
+          text: opening.reply,
+          koreanMeaning: opening.koreanMeaning,
+          tip: opening.tip,
+        },
+      ];
+    });
+    setSuggestions(opening.suggestions);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedVoice, turns, session.scenarioId]);
 
   const handleSend = async (customText?: string) => {
     const text = (customText ?? inputText).trim();
@@ -522,14 +636,8 @@ export function ConversationStage({
   const handleRestartTest = () => {
     stopSpeaking();
     setPlayingTurn(null);
-    activeRequestRef.current += 1;
-    abortRef.current?.abort();
     setReport(null);
-    setTurns([]);
-    setReadyToFinish(false);
-    setSuggestions([]);
-    startedSessionRef.current = session.scenarioId;
-    void fetchNextTeacherTurn({ isStart: true, history: [] });
+    startInstantOpening({ speak: true });
   };
 
   return (
@@ -811,9 +919,20 @@ export function ConversationStage({
               {/* Input / Mic / Test Finish Bar */}
               <div className="p-4 sm:p-5 bg-white border-t border-[#dfe5e1] space-y-3">
                 {errorMsg && (
-                  <p className="text-xs text-[#b91c1c]" role="alert">
-                    {errorMsg}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2" role="alert">
+                    <p className="text-xs text-[#b91c1c]">{errorMsg}</p>
+                    {retryAvailable && (
+                      <button
+                        type="button"
+                        onClick={handleRetryLastTurn}
+                        disabled={isLoading}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#b91c1c] text-white text-xs font-semibold hover:bg-[#991b1b] disabled:opacity-45 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        다시 시도
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 <form
