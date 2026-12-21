@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Award, ArrowRight, CheckCircle2, RotateCcw, Star, Volume2 } from 'lucide-react';
-import { speakWithTeacherVoice } from '../lib/audio';
+import { prefetchTeacherVoice, speakWithTeacherVoice } from '../lib/audio';
 import type { TestEvaluationReport, VoiceId } from '../types';
 
 interface ReportCardProps {
@@ -22,8 +22,10 @@ export function ReportCard({
 }: ReportCardProps) {
   const [playingLine, setPlayingLine] = useState<string | null>(null);
 
+  const getEnglishPart = (phrase: string) => phrase.split('—')[0]?.trim() || phrase;
+
   const playPhrase = async (phrase: string) => {
-    const englishPart = phrase.split('—')[0]?.trim() || phrase;
+    const englishPart = getEnglishPart(phrase);
     try {
       setPlayingLine(phrase);
       await speakWithTeacherVoice(englishPart, selectedVoice, { slow: false });
@@ -129,6 +131,7 @@ export function ReportCard({
                 <button
                   key={idx}
                   type="button"
+                  onPointerEnter={() => prefetchTeacherVoice(getEnglishPart(phrase), selectedVoice)}
                   onClick={() => playPhrase(phrase)}
                   className="flex items-center justify-between gap-3 text-left px-4 py-3 rounded-lg bg-[#f7f8f6] hover:bg-[#edf2ee] transition-colors cursor-pointer"
                 >

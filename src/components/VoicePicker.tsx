@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Check, Volume2, Square } from 'lucide-react';
 import { VOICE_OPTIONS } from '../data/voices';
-import { speakWithTeacherVoice, stopSpeaking } from '../lib/audio';
+import { prefetchTeacherVoice, speakWithTeacherVoice, stopSpeaking } from '../lib/audio';
 import type { VoiceId } from '../types';
 
 interface VoicePickerProps {
@@ -108,6 +108,7 @@ export function VoicePicker({ selectedVoice, onSelectVoice, compact = false }: V
                 </span>
                 <button
                   type="button"
+                  onPointerEnter={() => prefetchTeacherVoice(voice.sampleLine, voice.id)}
                   onClick={(e) => handlePreview(e, voice.id, voice.sampleLine)}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     isPlaying

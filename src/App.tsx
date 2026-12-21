@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Award, Cloud, Edit3, Check } from 'lucide-react';
+import { ArrowRight, Award, Cloud, Edit3, Check, MessagesSquare } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Header, type AppView } from './components/Header';
 import { VoicePicker } from './components/VoicePicker';
 import { TrackView } from './components/TrackView';
+import { FreeTalkSetup } from './components/FreeTalkSetup';
 import {
   ConversationStage,
   type ActiveSessionConfig,
@@ -96,6 +97,7 @@ export default function App() {
   const [totalSessions, setTotalSessions] = useState(0);
   const [reports, setReports] = useState<TestEvaluationReport[]>([]);
   const [activeSession, setActiveSession] = useState<ActiveSessionConfig | null>(null);
+  const [freeTalkOpen, setFreeTalkOpen] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   // Hydrate guest local state immediately for zero-latency entry
@@ -282,6 +284,7 @@ export default function App() {
 
   const handleNavigate = (target: AppView) => {
     setStatusNotice(null);
+    setFreeTalkOpen(false);
     if (target === 'daily' || target === 'soccer') {
       setLastTrack(target);
     }
@@ -332,19 +335,23 @@ export default function App() {
           <TrackView
             track="daily"
             unlockedLevel={dailyUnlockedLevel}
+            unlockedLevels={{ daily: dailyUnlockedLevel, soccer: soccerUnlockedLevel }}
             selectedVoice={selectedVoice}
             completedScenarios={completedScenarios}
             onBackHome={() => handleNavigate('home')}
             onStartSession={handleStartSession}
+            onSelectVoice={handleSelectVoice}
           />
         ) : view === 'soccer' ? (
           <TrackView
             track="soccer"
             unlockedLevel={soccerUnlockedLevel}
+            unlockedLevels={{ daily: dailyUnlockedLevel, soccer: soccerUnlockedLevel }}
             selectedVoice={selectedVoice}
             completedScenarios={completedScenarios}
             onBackHome={() => handleNavigate('home')}
             onStartSession={handleStartSession}
+            onSelectVoice={handleSelectVoice}
           />
         ) : view === 'reports' ? (
           <main className="max-w-4xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8 flex-1">
@@ -531,6 +538,33 @@ export default function App() {
               })}
             </section>
 
+            {/* FREE TALK ENTRANCE */}
+            <section className="relative overflow-hidden rounded-2xl border border-[#cfe0d4] bg-gradient-to-br from-[#132018] via-[#173a27] to-[#15803d] p-6 sm:p-8 text-white shadow-sm">
+              <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-5">
+                <div className="space-y-2 max-w-2xl">
+                  <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#bbf7d0]">
+                    <MessagesSquare className="w-3.5 h-3.5" />
+                    자유 프리토킹 · FREE TALK
+                  </p>
+                  <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight">
+                    하고 싶은 이야기로 끝없이 수다 떨기
+                  </h2>
+                  <p className="text-sm sm:text-base text-white/85 leading-relaxed">
+                    오늘 학교 이야기, 좋아하는 축구 선수, 유럽 여행, 나의 꿈… 주제를 고르거나 직접 적으면
+                    선생님·코치님 4명 중 한 명이 대본 없이 자연스럽게 대화를 이어 가요.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFreeTalkOpen(true)}
+                  className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-white text-[#132018] hover:bg-[#f0fdf4] text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  자유 프리토킹 시작
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            </section>
+
             {/* 4 Selectable Teacher / Coach Voices */}
             <section className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
@@ -574,6 +608,20 @@ export default function App() {
               </section>
             )}
           </main>
+        )}
+
+        {freeTalkOpen && (
+          <FreeTalkSetup
+            defaultTrack={lastTrack}
+            unlockedLevels={{ daily: dailyUnlockedLevel, soccer: soccerUnlockedLevel }}
+            selectedVoice={selectedVoice}
+            onSelectVoice={handleSelectVoice}
+            onStart={(session) => {
+              setFreeTalkOpen(false);
+              handleStartSession(session);
+            }}
+            onClose={() => setFreeTalkOpen(false)}
+          />
         )}
 
         <footer className="mt-auto border-t border-[#dfe5e1] bg-white">

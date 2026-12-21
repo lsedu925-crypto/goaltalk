@@ -58,6 +58,72 @@ const LEVEL_GUIDES: Record<number, string> = {
   4: 'Elementary grade 6+ real-world abroad level (natural friendly dialogue, two short sentences connected smoothly, expressing opinions, goals, game reflection, polite problem-solving).',
 };
 
+const MAX_HISTORY_TURNS = 14;
+// Output is reply(1-2 sentences) + Korean meaning + short tip + 3 suggestions.
+// A cap keeps runaway generations short; it does not slow down normal replies.
+const CHAT_MAX_OUTPUT_TOKENS = 900;
+const EVAL_MAX_OUTPUT_TOKENS = 2048;
+
+// "reply" is intentionally the FIRST property so streamed JSON text contains the
+// English line before anything else — the client can show and speak it right away.
+const CHAT_SCHEMA = {
+  type: 'object',
+  properties: {
+    reply: { type: 'string' },
+    koreanMeaning: { type: 'string' },
+    tip: { type: 'string' },
+    readyToFinish: { type: 'boolean' },
+    suggestions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          en: { type: 'string' },
+          ko: { type: 'string' },
+        },
+        required: ['en', 'ko'],
+      },
+    },
+  },
+  required: ['reply', 'koreanMeaning', 'tip', 'readyToFinish', 'suggestions'],
+};
+
+type ChatMode = 'roleplay' | 'test' | 'free';
+
+interface IncomingTurn {
+  role: 'teacher' | 'student';
+  text: string;
+}
+
+interface ChatRequest {
+  mode: ChatMode;
+  track: 'daily' | 'soccer';
+  level: number;
+  voiceId: string;
+  scenarioTitle: string;
+  scenarioRole: string;
+  scenarioGoal: string;
+  topic: string;
+  nickname: string;
+  keyPhrases: string[];
+  history: IncomingTurn[];
+  userMessage: string;
+  isStart: boolean;
+}
+
+interface ChatSuggestion {
+  en: string;
+  ko: string;
+}
+
+interface ChatReply {
+  reply: string;
+  koreanMeaning: string;
+  tip: string;
+  readyToFinish: boolean;
+  suggestions: ChatSuggestion[];
+}
+
 function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
   if (!raw) return fallback;
   const trimmed = raw.trim();
@@ -77,6 +143,58 @@ function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
+/**
+ * Best-effort recovery of a string value at `key` from JSON text that may be
+ * cut off mid-string. Used when the structured output did not parse cleanly.
+ */
+function extractJsonStringField(raw: string, key: string): { value: string; closed: boolean } | null {
+  const match = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
+  if (!match) return null;
+  let i = match.index + match[0].length;
+  let out = '';
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '\\') {
+      const next = raw[i + 1];
+      if (next === undefined) break;
+      if (next === 'n') { out += '\n'; i += 2; continue; }
+      if (next === 't') { out += '\t'; i += 2; continue; }
+      if (next === 'r') { out += '\r'; i += 2; continue; }
+      if (next === 'b') { out += '\b'; i += 2; continue; }
+      if (next === 'f') { out += '\f'; i += 2; continue; }
+      if (next === 'u') {
+        const hex = raw.slice(i + 2, i + 6);
+        if (hex.length < 4) break;
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) { i += 2; continue; }
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 6;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return { value: out, closed: true };
+    out += ch;
+    i++;
+  }
+  return { value: out, closed: false };
+}
+
+function extractTextFromSteps(steps: unknown): string {
+  if (!Array.isArray(steps)) return '';
+  let out = '';
+  for (const step of steps) {
+    const s = step as { type?: string; content?: Array<{ type?: string; text?: string }> } | null;
+    if (s?.type === 'model_output' && Array.isArray(s.content)) {
+      for (const part of s.content) {
+        if (part?.type === 'text' && typeof part.text === 'string') out += part.text;
+      }
+    }
+  }
+  return out;
+}
+
 function getApiErrorStatus(err: unknown): { status: number; message: string } {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
@@ -93,15 +211,10 @@ function clampText(input: unknown, maxLen: number): string {
   return input.trim().slice(0, maxLen);
 }
 
-interface IncomingTurn {
-  role: 'teacher' | 'student';
-  text: string;
-}
-
 function sanitizeHistory(raw: unknown): IncomingTurn[] {
   if (!Array.isArray(raw)) return [];
   return raw
-    .slice(-16)
+    .slice(-MAX_HISTORY_TURNS)
     .filter((item): item is IncomingTurn => {
       return (
         Boolean(item) &&
@@ -117,6 +230,283 @@ function sanitizeHistory(raw: unknown): IncomingTurn[] {
     }));
 }
 
+function parseChatRequest(body: Record<string, unknown> | undefined): ChatRequest {
+  const rawMode = body?.mode;
+  const mode: ChatMode = rawMode === 'test' ? 'test' : rawMode === 'free' ? 'free' : 'roleplay';
+  return {
+    mode,
+    track: body?.track === 'soccer' ? 'soccer' : 'daily',
+    level: Math.min(4, Math.max(1, Number(body?.level) || 1)),
+    voiceId: typeof body?.voiceId === 'string' && ALLOWED_VOICES.has(body.voiceId) ? body.voiceId : 'Kore',
+    scenarioTitle: clampText(body?.scenarioTitle, 100) || (mode === 'free' ? 'Free Talk' : 'English Practice'),
+    scenarioRole: clampText(body?.scenarioRole, 200) || 'friendly English conversation partner',
+    scenarioGoal: clampText(body?.scenarioGoal, 200) || 'practice natural conversation',
+    topic: clampText(body?.topic, 160),
+    nickname: clampText(body?.nickname, 30) || 'Donghyun',
+    keyPhrases: Array.isArray(body?.keyPhrases)
+      ? (body.keyPhrases as unknown[]).slice(0, 8).map((p) => clampText(p, 120)).filter(Boolean)
+      : [],
+    history: sanitizeHistory(body?.history),
+    userMessage: clampText(body?.userMessage, 400),
+    isStart: Boolean(body?.isStart),
+  };
+}
+
+function buildChatPrompt(req: ChatRequest): { systemInstruction: string; promptText: string } {
+  const voiceInfo = VOICE_PROFILES[req.voiceId] || VOICE_PROFILES.Kore;
+  const levelGuide = LEVEL_GUIDES[req.level] || LEVEL_GUIDES[1];
+  const lines: string[] = [];
+
+  lines.push(
+    `You are ${voiceInfo.name}, a ${voiceInfo.role} talking with a 6th-grade Korean youth soccer player (nickname: "${req.nickname}") who dreams of living and playing soccer abroad.`
+  );
+  lines.push(`Difficulty Level ${req.level}/4: ${levelGuide}`);
+
+  if (req.mode === 'free') {
+    lines.push(
+      `Mode: FREE TALK (자유 프리토킹) — there is no script. Topic: "${req.scenarioTitle}"${req.topic ? ` (${req.topic})` : ''}. Your role: ${req.scenarioRole}.`
+    );
+    lines.push(
+      `Let ${req.nickname} lead. Talk naturally about anything they bring up — school, soccer, favorite players, travel, food, feelings, dreams. Share a short thought of your own, then ask one easy, fun follow-up question.`
+    );
+  } else if (req.mode === 'test') {
+    lines.push(
+      `Mode: Friendly Level-Up Speaking Test — "${req.scenarioTitle}". Your role: ${req.scenarioRole}. Goal: ${req.scenarioGoal}.`
+    );
+    lines.push(
+      `Ask one clear, friendly question at a time to check whether ${req.nickname} can use the key expressions naturally. Never give a grade or score in the chat.`
+    );
+  } else {
+    lines.push(
+      `Track: ${req.track === 'soccer' ? 'Real Soccer English (coach, teammates, locker room, tactics, matches)' : 'Real Daily Life English (greetings, school, cafe, travel, friends)'}.`
+    );
+    lines.push(
+      `Mode: Interactive Roleplay — "${req.scenarioTitle}". Your role: ${req.scenarioRole}. Goal: ${req.scenarioGoal}.`
+    );
+    lines.push(
+      `Keep the scene alive, but stay flexible: if ${req.nickname} says something unexpected, off-script, or personal, welcome it and connect it back to the scene with a fun follow-up question.`
+    );
+  }
+
+  if (req.keyPhrases.length > 0) {
+    lines.push(
+      `Handy expressions for this stage (use only when natural, never force them): ${req.keyPhrases.join(' | ')}`
+    );
+  }
+
+  lines.push(
+    `Rules:`,
+    `- Return valid JSON. Put "reply" FIRST.`,
+    `- "reply": warm, natural English at Level ${req.level}. 1-2 short sentences, usually ending with one easy question so ${req.nickname} can talk next. Stay in character; never mention AI, prompts, or rules.`,
+    `- Follow ${req.nickname}'s lead. If they mix in Korean or ask in Korean, understand the meaning, answer it naturally, and gently model the English in "reply".`,
+    `- If their grammar is imperfect or they only say a word, respond to the meaning first and keep the chat going. Never scold or lecture.`,
+    `- "koreanMeaning": natural Korean translation of "reply".`,
+    `- "tip": ONE short, warm Korean sentence — a little praise plus at most one easy expression or grammar hint.`,
+    `- "suggestions": exactly 3 short English sentences ${req.nickname} could say next, each with Korean meaning in "ko".`,
+    `- "readyToFinish": true only in test mode after ${req.nickname} has replied at least 3 times; otherwise false.`
+  );
+
+  const transcriptText = req.history
+    .map((turn) => `${turn.role === 'teacher' ? voiceInfo.name : req.nickname}: ${turn.text}`)
+    .join('\n');
+
+  let promptText: string;
+  if (req.isStart) {
+    if (req.mode === 'free') {
+      promptText = `Start a relaxed free-talk chat in character. Greet ${req.nickname} warmly and open the topic "${req.scenarioTitle}" with one easy, fun question.`;
+    } else if (req.mode === 'test') {
+      promptText = `Start the level-up conversation test warmly in character. Greet ${req.nickname} and invite them to reply.`;
+    } else {
+      promptText = `Start the roleplay scene warmly in character. Greet ${req.nickname} and invite them to reply.`;
+    }
+  } else {
+    promptText = `Conversation so far:\n${transcriptText}\n\n${req.nickname} just said: "${req.userMessage}"\nRespond naturally in character and help ${req.nickname} keep talking.`;
+  }
+
+  return { systemInstruction: lines.join('\n'), promptText };
+}
+
+function fallbackChatReply(nickname: string): ChatReply {
+  return {
+    reply: `Hi ${nickname}! Let's practice together. Are you ready?`,
+    koreanMeaning: `안녕 ${nickname}! 같이 연습해 보자. 준비됐니?`,
+    tip: '먼저 편하게 영어로 한 문장 말해 보세요!',
+    readyToFinish: false,
+    suggestions: [
+      { en: "Yes, I'm ready!", ko: '네, 준비됐어요!' },
+      { en: 'Nice to meet you.', ko: '만나서 반가워요.' },
+      { en: "Let's start!", ko: '시작해요!' },
+    ],
+  };
+}
+
+function parseChatReply(raw: string | undefined, nickname: string): ChatReply | null {
+  const text = (raw || '').trim();
+  if (!text) return null;
+
+  const parsed = safeJsonParse<Record<string, unknown> | null>(text, null);
+  let reply = '';
+  let koreanMeaning = '';
+  let tip = '';
+  let readyToFinish = false;
+  let suggestions: ChatSuggestion[] = [];
+
+  if (parsed && typeof parsed === 'object') {
+    reply = clampText(parsed.reply, 600);
+    koreanMeaning = clampText(parsed.koreanMeaning, 600);
+    tip = clampText(parsed.tip, 400);
+    readyToFinish = Boolean(parsed.readyToFinish);
+    if (Array.isArray(parsed.suggestions)) {
+      suggestions = (parsed.suggestions as unknown[])
+        .map((item) => {
+          const obj = (item || {}) as Record<string, unknown>;
+          return { en: clampText(obj.en, 160), ko: clampText(obj.ko, 160) };
+        })
+        .filter((item) => item.en.length > 0)
+        .slice(0, 3);
+    }
+  }
+
+  if (!reply) {
+    const partial = extractJsonStringField(text, 'reply');
+    if (partial && partial.value.trim()) reply = clampText(partial.value, 600);
+  }
+  if (!koreanMeaning) {
+    const partial = extractJsonStringField(text, 'koreanMeaning');
+    if (partial) koreanMeaning = clampText(partial.value, 600);
+  }
+  if (!tip) {
+    const partial = extractJsonStringField(text, 'tip');
+    if (partial) tip = clampText(partial.value, 400);
+  }
+
+  if (!reply) return null;
+  if (suggestions.length === 0) {
+    suggestions = fallbackChatReply(nickname).suggestions;
+  }
+  return { reply, koreanMeaning, tip, readyToFinish, suggestions };
+}
+
+function isThinkingLevelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const mentionsThinking = /thinking_level|thinking level|minimal/i.test(msg);
+  const looksInvalid = /INVALID_ARGUMENT|invalid|unsupported|not supported|400|unknown name|enum/i.test(msg);
+  return mentionsThinking && looksInvalid;
+}
+
+const THINKING_LEVELS = ['minimal', 'low'] as const;
+
+async function createChatInteraction(args: { systemInstruction: string; promptText: string }) {
+  let lastErr: unknown;
+  for (const thinkingLevel of THINKING_LEVELS) {
+    try {
+      return await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: args.systemInstruction,
+        input: args.promptText,
+        store: false,
+        generation_config: {
+          thinking_level: thinkingLevel,
+          max_output_tokens: CHAT_MAX_OUTPUT_TOKENS,
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: CHAT_SCHEMA,
+        },
+      });
+    } catch (err) {
+      lastErr = err;
+      if (!isThinkingLevelError(err)) throw err;
+    }
+  }
+  throw lastErr;
+}
+
+async function createChatInteractionStream(args: { systemInstruction: string; promptText: string }) {
+  let lastErr: unknown;
+  for (const thinkingLevel of THINKING_LEVELS) {
+    try {
+      return await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: args.systemInstruction,
+        input: args.promptText,
+        store: false,
+        stream: true,
+        generation_config: {
+          thinking_level: thinkingLevel,
+          max_output_tokens: CHAT_MAX_OUTPUT_TOKENS,
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: CHAT_SCHEMA,
+        },
+      });
+    } catch (err) {
+      lastErr = err;
+      if (!isThinkingLevelError(err)) throw err;
+    }
+  }
+  throw lastErr;
+}
+
+async function runChatUnary(req: ChatRequest): Promise<ChatReply> {
+  const { systemInstruction, promptText } = buildChatPrompt(req);
+  const interaction = await createChatInteraction({ systemInstruction, promptText });
+  return parseChatReply(interaction.output_text, req.nickname) || fallbackChatReply(req.nickname);
+}
+
+async function runChatStreaming(
+  req: ChatRequest,
+  onDelta?: (text: string) => void
+): Promise<ChatReply> {
+  const { systemInstruction, promptText } = buildChatPrompt(req);
+  let raw = '';
+  let streamError: unknown = null;
+
+  try {
+    const stream = await createChatInteractionStream({ systemInstruction, promptText });
+    for await (const event of stream) {
+      if (event.event_type === 'step.delta') {
+        const delta = event.delta;
+        if (delta && delta.type === 'text' && typeof delta.text === 'string' && delta.text) {
+          raw += delta.text;
+          onDelta?.(delta.text);
+        }
+      } else if (event.event_type === 'interaction.completed') {
+        if (!raw) {
+          const full = extractTextFromSteps(event.interaction?.steps);
+          if (full) {
+            raw = full;
+            onDelta?.(full);
+          }
+        }
+      } else if (event.event_type === 'error') {
+        streamError = new Error(event.error?.message || 'Interaction stream error');
+      }
+    }
+  } catch (err) {
+    streamError = err;
+    if (!raw) throw err;
+  }
+
+  const parsed = parseChatReply(raw, req.nickname);
+  if (parsed) {
+    if (streamError) {
+      console.warn('Chat stream ended early; kept recovered reply.', streamError);
+    }
+    return parsed;
+  }
+
+  // Nothing usable came out of the stream: fall back to a regular call.
+  return runChatUnary(req);
+}
+
+// In-memory TTS cache so repeated lines (replays, refreshes, prefetches) are instant.
+const TTS_CACHE_MAX = 80;
+const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -125,114 +515,68 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // 1) AI Teacher / Coach Roleplay & Level-Up Test Turn
+  // 1) AI Teacher / Coach Roleplay, Free Talk & Level-Up Test Turn (single JSON response)
   app.post('/api/chat', async (req, res) => {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
       return;
     }
 
-    const mode = req.body?.mode === 'test' ? 'test' : 'roleplay';
-    const track = req.body?.track === 'soccer' ? 'soccer' : 'daily';
-    const level = Math.min(4, Math.max(1, Number(req.body?.level) || 1));
-    const voiceId = ALLOWED_VOICES.has(req.body?.voiceId) ? req.body.voiceId : 'Kore';
-    const scenarioTitle = clampText(req.body?.scenarioTitle, 100) || 'English Practice';
-    const scenarioRole = clampText(req.body?.scenarioRole, 200) || 'friendly English partner';
-    const scenarioGoal = clampText(req.body?.scenarioGoal, 200) || 'practice natural conversation';
-    const nickname = clampText(req.body?.nickname, 30) || 'Donghyun';
-    const keyPhrases = Array.isArray(req.body?.keyPhrases)
-      ? req.body.keyPhrases.slice(0, 8).map((p: unknown) => clampText(p, 120)).filter(Boolean)
-      : [];
-    const history = sanitizeHistory(req.body?.history);
-    const userMessage = clampText(req.body?.userMessage, 400);
-    const isStart = Boolean(req.body?.isStart);
-
-    const voiceInfo = VOICE_PROFILES[voiceId] || VOICE_PROFILES.Kore;
-    const levelGuide = LEVEL_GUIDES[level] || LEVEL_GUIDES[1];
-
-    const systemInstruction = [
-      `You are ${voiceInfo.name}, a ${voiceInfo.role} helping a 6th-grade Korean youth soccer player (nickname: "${nickname}") who plans to live and play soccer abroad.`,
-      `Track: ${track === 'soccer' ? 'Real Soccer English (coach, teammates, dorm, tactics, matches)' : 'Real Daily Life English (greetings, school, cafe, travel, friends)'}.`,
-      `Scenario: ${scenarioTitle}. Your character role: ${scenarioRole}. Learning goal: ${scenarioGoal}.`,
-      `Difficulty Level ${level}/4: ${levelGuide}`,
-      `Mode: ${mode === 'test' ? 'Friendly Level-Up Speaking Test (ask one clear question at a time to check if the student can use key expressions naturally; do NOT give the test grade yet).' : 'Interactive Roleplay Practice (keep the scene lively, praise effort briefly, and nudge the student smoothly to speak next).' }`,
-      keyPhrases.length > 0 ? `Useful expressions for this stage: ${keyPhrases.join(' | ')}` : '',
-      `Rules:`,
-      `- Keep your "reply" in natural, encouraging English suited to Level ${level}. Maximum 1-2 short sentences.`,
-      `- Never break character or talk about AI.`,
-      `- Provide "koreanMeaning": accurate, natural Korean translation of your English reply.`,
-      `- Provide "tip": a short, friendly 1-sentence Korean tip (gentle praise if the student spoke well, or a super easy expression/grammar hint). On the very first turn, give a warm 1-sentence mission tip.`,
-      `- Provide "suggestions": exactly 3 short, natural English sentences the student could say next (with Korean meaning inside "ko").`,
-      `- Set "readyToFinish": true if mode is "test" and the student has replied at least 3 times, otherwise false.`,
-      `Return valid JSON matching the requested schema.`,
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    const transcriptText = history
-      .map((turn) => `${turn.role === 'teacher' ? voiceInfo.name : nickname}: ${turn.text}`)
-      .join('\n');
-
-    const promptText = isStart
-      ? `Start the ${mode === 'test' ? 'level-up conversation test' : 'roleplay scene'} warmly in character. Greet ${nickname} and invite them to reply.`
-      : `Conversation so far:\n${transcriptText}\n\n${nickname} just said: "${userMessage}"\nRespond naturally in character and encourage ${nickname}.`;
-
+    const chatReq = parseChatRequest(req.body);
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: promptText,
-        store: false,
-        generation_config: { thinking_level: 'low' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              reply: { type: 'string' },
-              koreanMeaning: { type: 'string' },
-              tip: { type: 'string' },
-              readyToFinish: { type: 'boolean' },
-              suggestions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    en: { type: 'string' },
-                    ko: { type: 'string' },
-                  },
-                  required: ['en', 'ko'],
-                },
-              },
-            },
-            required: ['reply', 'koreanMeaning', 'tip', 'readyToFinish', 'suggestions'],
-          },
-        },
-      });
-
-      const parsed = safeJsonParse(interaction.output_text, {
-        reply: `Hi ${nickname}! Let's practice together. Are you ready?`,
-        koreanMeaning: `안녕 ${nickname}! 같이 연습해 보자. 준비됐니?`,
-        tip: '먼저 편하게 영어로 한 문장 말해 보세요!',
-        readyToFinish: false,
-        suggestions: [
-          { en: "Yes, I'm ready!", ko: '네, 준비됐어요!' },
-          { en: 'Nice to meet you.', ko: '만나서 반가워요.' },
-          { en: "Let's start!", ko: '시작해요!' },
-        ],
-      });
-
-      res.json({
-        reply: parsed.reply,
-        koreanMeaning: parsed.koreanMeaning,
-        tip: parsed.tip,
-        readyToFinish: Boolean(parsed.readyToFinish),
-        suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 3) : [],
-      });
+      const reply = await runChatUnary(chatReq);
+      res.json(reply);
     } catch (err) {
       const mapped = getApiErrorStatus(err);
       res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // 1b) Streaming chat (NDJSON). The model streams JSON text with "reply" first, so the
+  // client can display and speak the English line as soon as that field closes, while
+  // the Korean meaning, tip, and suggestions finish arriving.
+  app.post('/api/chat/stream', async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+
+    const chatReq = parseChatRequest(req.body);
+    res.status(200);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let finished = false;
+    let clientClosed = false;
+    res.on('close', () => {
+      clientClosed = true;
+    });
+
+    const send = (payload: unknown) => {
+      if (finished || clientClosed) return;
+      try {
+        res.write(`${JSON.stringify(payload)}\n`);
+      } catch {
+        clientClosed = true;
+      }
+    };
+
+    send({ type: 'start' });
+    try {
+      const reply = await runChatStreaming(chatReq, (text) => send({ type: 'delta', text }));
+      send({ type: 'done', ...reply });
+    } catch (err) {
+      const mapped = getApiErrorStatus(err);
+      send({ type: 'error', error: mapped.message, status: mapped.status });
+    } finally {
+      finished = true;
+      try {
+        res.end();
+      } catch {
+        // connection already closed
+      }
     }
   });
 
@@ -271,7 +615,7 @@ async function startServer() {
       `5. "practicePhrases": 3 short, super useful English phrases to practice next, formatted as "English phrase — 한국어 뜻"`,
       `6. "teacherClosing": 따뜻한 영어 응원 한마디와 한국어 해석.`,
       `Set "passed" to true if the student communicated the main idea across turns (be encouraging: score >= 65 passes). If the student barely answered or had major misunderstandings, set passed=false with score 45-64 and super warm encouragement to retry.`,
-      `Return valid JSON matching the schema.`,
+      `Keep each section concise (1-2 sentences) and return valid JSON matching the schema.`,
     ].join('\n');
 
     try {
@@ -280,7 +624,7 @@ async function startServer() {
         system_instruction: systemInstruction,
         input: `Here is the level test conversation transcript:\n\n${transcript}\n\nEvaluate ${nickname}'s performance now.`,
         store: false,
-        generation_config: { thinking_level: 'medium' },
+        generation_config: { thinking_level: 'low', max_output_tokens: EVAL_MAX_OUTPUT_TOKENS },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -375,6 +719,18 @@ async function startServer() {
       return;
     }
 
+    const cacheKey = `${voiceId}:${slow ? 'slow' : 'normal'}:${text}`;
+    const cached = ttsCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-TTS-Cache', 'hit');
+      res.json({
+        audioBase64: cached.audioBase64,
+        mimeType: cached.mimeType,
+        voiceId,
+      });
+      return;
+    }
+
     const voiceInfo = VOICE_PROFILES[voiceId] || VOICE_PROFILES.Kore;
     const style = slow
       ? `${voiceInfo.style}, speaking slowly and extra clearly for an English learner`
@@ -413,6 +769,13 @@ async function startServer() {
         return;
       }
 
+      ttsCache.set(cacheKey, { audioBase64: audioData, mimeType: 'audio/wav' });
+      if (ttsCache.size > TTS_CACHE_MAX) {
+        const oldestKey = ttsCache.keys().next().value;
+        if (oldestKey) ttsCache.delete(oldestKey);
+      }
+
+      res.setHeader('X-TTS-Cache', 'miss');
       res.json({
         audioBase64: audioData,
         mimeType: 'audio/wav',

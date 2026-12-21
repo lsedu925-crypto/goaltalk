@@ -5,6 +5,7 @@ import {
   Award,
   CheckCircle2,
   Lock,
+  MessagesSquare,
   Play,
   Volume2,
 } from 'lucide-react';
@@ -14,27 +15,32 @@ import {
   getScenariosByTrackAndLevel,
 } from '../data/curriculum';
 import { SCENE_CATALOG, getVoiceById } from '../data/voices';
-import { speakWithTeacherVoice } from '../lib/audio';
+import { prefetchTeacherVoice, speakWithTeacherVoice } from '../lib/audio';
 import type { Scenario, TrackId, VoiceId } from '../types';
 import type { ActiveSessionConfig } from './ConversationStage';
+import { FreeTalkSetup } from './FreeTalkSetup';
 
 interface TrackViewProps {
   track: TrackId;
   unlockedLevel: number;
+  unlockedLevels: { daily: number; soccer: number };
   selectedVoice: VoiceId;
   completedScenarios: string[];
   onBackHome: () => void;
   onStartSession: (session: ActiveSessionConfig) => void;
+  onSelectVoice?: (voiceId: VoiceId) => void;
   onUnlockPreviewLevel?: (level: number) => void;
 }
 
 export function TrackView({
   track,
   unlockedLevel,
+  unlockedLevels,
   selectedVoice,
   completedScenarios,
   onBackHome,
   onStartSession,
+  onSelectVoice,
 }: TrackViewProps) {
   const trackMeta = TRACK_INFO[track];
   const levels = getLevelsByTrack(track);
@@ -44,6 +50,7 @@ export function TrackView({
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [playingPhrase, setPlayingPhrase] = useState<string | null>(null);
   const [previewScenario, setPreviewScenario] = useState<Scenario | null>(null);
+  const [freeTalkOpen, setFreeTalkOpen] = useState(false);
 
   const currentLevelInfo = levels.find((l) => l.level === activeLevel) || levels[0];
   const scenarios = getScenariosByTrackAndLevel(track, currentLevelInfo.level);
@@ -149,6 +156,37 @@ export function TrackView({
         </div>
       </div>
 
+      {/* Free Talk Banner */}
+      <section className="bg-white border border-[#dfe5e1] rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div
+            className={`inline-flex items-center justify-center w-10 h-10 rounded-xl shrink-0 ${
+              track === 'soccer' ? 'bg-[#f0fdf4] text-[#15803d]' : 'bg-[#eff6ff] text-[#1d4ed8]'
+            }`}
+          >
+            <MessagesSquare className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="text-xs font-semibold text-[#55645b]">자유 프리토킹 · FREE TALK</p>
+            <h2 className="font-display text-lg sm:text-xl font-bold text-[#132018]">
+              정해진 장면 말고, 하고 싶은 이야기로 자유롭게
+            </h2>
+            <p className="text-sm text-[#4a5950] mt-1 leading-relaxed">
+              좋아하는 축구 선수, 최근 경기, 여행, 오늘 학교 이야기… 주제를 고르거나 직접 적어서{' '}
+              {voiceInfo.koreanTitle}과 끝없이 대화해요.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setFreeTalkOpen(true)}
+          className={`inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${accentBtn}`}
+        >
+          자유 프리토킹 시작
+          <ArrowRight className="w-4 h-4" />
+        </button>
+      </section>
+
       {/* Level Selector Tabs */}
       <section className="space-y-3">
         <h2 className="font-display text-lg font-bold text-[#132018]">
@@ -246,6 +284,8 @@ export function TrackView({
                     src={sceneMeta.imageUrl}
                     alt={sceneMeta.label}
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     className="w-full h-full object-cover object-center"
                   />
                   <div
@@ -334,6 +374,7 @@ export function TrackView({
                   </div>
                   <button
                     type="button"
+                    onPointerEnter={() => prefetchTeacherVoice(phrase.en, selectedVoice)}
                     onClick={() => handlePlaySample(phrase.en)}
                     className={`p-2 rounded-lg shrink-0 transition-colors cursor-pointer ${
                       playingPhrase === phrase.en
@@ -381,6 +422,20 @@ export function TrackView({
           </button>
         </div>
       </section>
+
+      {freeTalkOpen && (
+        <FreeTalkSetup
+          defaultTrack={track}
+          unlockedLevels={unlockedLevels}
+          selectedVoice={selectedVoice}
+          onSelectVoice={onSelectVoice}
+          onStart={(session) => {
+            setFreeTalkOpen(false);
+            onStartSession(session);
+          }}
+          onClose={() => setFreeTalkOpen(false)}
+        />
+      )}
     </main>
   );
 }
